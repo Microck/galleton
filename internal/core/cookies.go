@@ -308,7 +308,16 @@ func parseSetCookiesPartial(lines []string) ([]*http.Cookie, bool) {
 	for _, line := range lines {
 		c, err := http.ParseSetCookie(line)
 		if err != nil || c.Partitioned {
-			rejected = true
+			// Providers may send partitioned (CHIPS) or non-standard cookies
+			// alongside the credential rotation. Skip such a cookie instead of
+			// failing the whole rotation; a protected credential that is not
+			// replaced is still caught by the renewal checks. A line that is
+			// not a name=value cookie at all keeps the terminal behaviour.
+			name, _, hasValue := strings.Cut(line, "=")
+			name = strings.TrimSpace(name)
+			if !hasValue || name == "" || strings.ContainsAny(name, " \t;") {
+				rejected = true
+			}
 			continue
 		}
 		out = append(out, c)
