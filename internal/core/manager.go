@@ -670,9 +670,8 @@ func (m *Manager) Capture(id, rawURL string, lines []string) (Metadata, error) {
 	if err != nil {
 		return Metadata{}, err
 	}
-	cookies, rejected := parseSetCookiesPartial(lines)
-	cookies = withoutProtected(cookies, p.protected)
 	n := cloneState(e.state)
+	cookies, rejected := parseResourceCookies(lines, n.Cookies, p.protected)
 	accepted := 0
 	if len(cookies) > 0 {
 		n.Cookies, accepted, _, err = updateCookiesIn(n.Cookies, u, cookies, time.Now().UTC(), p.cookieDomain)
@@ -832,10 +831,7 @@ func (m *Manager) Request(id string, in RequestInput) (RequestResult, error) {
 	n := cloneState(e.state)
 	n.PendingRequest = false
 	if lines := resp.Header.Values("Set-Cookie"); len(lines) > 0 {
-		cookies, rejected := parseSetCookiesPartial(lines)
-		// Only renewal may replace protected credential cookies, so a guest
-		// page cannot overwrite the imported session's tokens.
-		cookies = withoutProtected(cookies, p.protected)
+		cookies, rejected := parseResourceCookies(lines, n.Cookies, p.protected)
 		accepted := 0
 		if len(cookies) > 0 {
 			n.Cookies, accepted, _, err = updateCookiesIn(n.Cookies, u, cookies, time.Now().UTC(), p.cookieDomain)

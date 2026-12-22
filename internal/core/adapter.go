@@ -290,7 +290,7 @@ func performRefresh(s *State, p *Provider, client *http.Client, req *http.Reques
 	var cookieProblem *Problem
 	held := protectedHeld(s.Cookies, p.protected, now)
 	if lines := resp.Header.Values("Set-Cookie"); len(lines) > 0 {
-		cookies, rejected := parseSetCookiesPartial(lines)
+		cookies, rejected := parseRenewalCookies(lines, s.Cookies, p.protected)
 		if rejected {
 			cookieProblem = problem(502, "protocol_error", "The provider returned an invalid or unsupported cookie rotation.")
 		}
