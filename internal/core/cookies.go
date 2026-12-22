@@ -299,7 +299,13 @@ func parseSetCookies(lines []string) ([]*http.Cookie, error) {
 	return out, nil
 }
 
-func parseSetCookiesPartial(lines []string) ([]*http.Cookie, bool) {
+// parseSetCookiesPartial returns the cookies it can store and whether the
+// response must be treated as a failed rotation. Providers may send partitioned
+// (CHIPS) or non-standard cookies next to the credential rotation. Those are
+// skipped, unless their name is in credentials: losing that replacement would
+// leave a spent credential in use. A line that is not a name=value cookie at
+// all always rejects, because it cannot be told apart from a lost credential.
+func parseSetCookiesPartial(lines []string, credentials map[string]bool) ([]*http.Cookie, bool) {
 	if len(lines) > 256 {
 		return nil, true
 	}
@@ -308,10 +314,43 @@ func parseSetCookiesPartial(lines []string) ([]*http.Cookie, bool) {
 	for _, line := range lines {
 		c, err := http.ParseSetCookie(line)
 		if err != nil || c.Partitioned {
-			rejected = true
+			name, _, hasValue := strings.Cut(line, "=")
+			name = strings.TrimSpace(name)
+			if !hasValue || name == "" || strings.ContainsAny(name, " \t;") || credentials[name] {
+				rejected = true
+			}
 			continue
 		}
 		out = append(out, c)
 	}
 	return out, rejected
+}
+
+// parseRenewalCookies reads the Set-Cookie lines of a renewal response. The
+// credentials are the adapter's protected cookies or, when it names none, every
+// cookie the session holds.
+func parseRenewalCookies(lines []string, stored []StoredCookie, protected map[string]bool) ([]*http.Cookie, bool) {
+	if len(protected) > 0 {
+		return parseSetCookiesPartial(lines, protected)
+	}
+	return parseSetCookiesPartial(lines, cookieNames(stored))
+}
+
+// parseResourceCookies reads the Set-Cookie lines of an ordinary response. Only
+// renewal may replace protected cookies, so here they are ignored in any form
+// and a guest page cannot overwrite the imported session's tokens.
+func parseResourceCookies(lines []string, stored []StoredCookie, protected map[string]bool) ([]*http.Cookie, bool) {
+	if len(protected) > 0 {
+		cookies, rejected := parseSetCookiesPartial(lines, nil)
+		return withoutProtected(cookies, protected), rejected
+	}
+	return parseSetCookiesPartial(lines, cookieNames(stored))
+}
+
+func cookieNames(stored []StoredCookie) map[string]bool {
+	names := make(map[string]bool, len(stored))
+	for _, c := range stored {
+		names[c.Cookie.Name] = true
+	}
+	return names
 }
