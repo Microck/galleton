@@ -280,3 +280,46 @@ func TestDownloadIsVerified(t *testing.T) {
 		t.Fatalf("%d downloads; the installed copy should be used", downloads)
 	}
 }
+
+// A process that starts while another goroutine writes the download inherits the
+// open file, and Linux refuses to run a file that is open for writing.
+func TestDownloadRunsWhileOtherProgramsStart(t *testing.T) {
+	ctx := context.Background()
+	program := build(t, "0.2.0")
+	raw, err := os.ReadFile(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(raw) }))
+	defer server.Close()
+	sum := sha256.Sum256(raw)
+	release := client.Release{Version: "0.2.0", Files: map[string]client.ReleaseFile{runtime.GOOS + "-" + runtime.GOARCH: {URL: server.URL, SHA256: hex.EncodeToString(sum[:])}}}
+	dir := stateDir(t, program)
+	stop := make(chan struct{})
+	var starting sync.WaitGroup
+	for range 4 {
+		starting.Add(1)
+		go func() {
+			defer starting.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = exec.Command(program, "version").Run()
+				}
+			}
+		}()
+	}
+	defer starting.Wait()
+	defer close(stop)
+	for range 10 {
+		if _, err := client.Open(ctx, client.Options{Dir: dir, Release: release}); err != nil {
+			t.Fatal(err)
+		}
+		// Without the installed copy, the next Open downloads again.
+		if err := os.RemoveAll(filepath.Join(dir, "bin")); err != nil && runtime.GOOS != "windows" {
+			t.Fatal(err)
+		}
+	}
+}

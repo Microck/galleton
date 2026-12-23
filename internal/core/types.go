@@ -10,7 +10,7 @@ import (
 )
 
 // Version is a variable only so that tests can build an older or newer daemon.
-var Version = "0.2.0"
+var Version = "0.2.1"
 
 // Provider is trusted: it comes from the operator's configuration file or from a
 // local program that registers it with the API token.

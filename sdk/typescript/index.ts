@@ -1,7 +1,8 @@
 /** Server-side client for an authenticated, loopback-only Galleton daemon. */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { writeFileSync } from "node:fs";
+import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -160,7 +161,9 @@ async function download(release: Release, target: string): Promise<void> {
   if (createHash("sha256").update(bytes).digest("hex") !== file.sha256.toLowerCase()) {
     throw new GalletonError("download_failed", "The Galleton download does not match its checksum; nothing was installed.");
   }
-  await writeFile(target, bytes, { mode: 0o700 });
+  // Not async: a process that starts meanwhile would inherit the open file, and
+  // Linux does not run a file that is open for writing.
+  writeFileSync(target, bytes, { mode: 0o700 });
 }
 async function up(dir: string, { release, executable }: OpenOptions): Promise<Endpoint> {
   // Without --min-version there is always an endpoint or an error.
