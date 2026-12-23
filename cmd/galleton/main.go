@@ -6,9 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/Microck/galleton/client"
-	"github.com/Microck/galleton/cookiefile"
-	"github.com/Microck/galleton/internal/core"
 	"io"
 	"net"
 	"net/http"
@@ -18,18 +15,66 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
+
+	"github.com/Microck/galleton/client"
+	"github.com/Microck/galleton/cookiefile"
+	"github.com/Microck/galleton/internal/core"
+	"github.com/Microck/galleton/internal/launch"
 )
+
+const usage = `Usage: galleton COMMAND [FLAGS] [ARGUMENT]
+
+Every program on this computer can share one Galleton. A program runs up,
+registers its provider once, and then uses the local API.
+
+Share the daemon
+  up                    start it if needed and print its address as JSON
+  service install       keep it running from login on, to renew unattended
+  service remove        stop that; saved sessions stay
+  service status
+  register FILE         add or update a provider (- reads stdin)
+  unregister NAME       remove a provider that no session uses
+  adopt DIR             move the sessions of another state directory here
+  providers             list the providers
+  pause, resume NAME    hold a provider (--seconds N) or release it
+  shutdown              stop the daemon
+
+Sessions
+  connect ID            save a login, from credentials JSON on stdin or from
+                        --cookies FILE --provider NAME
+  list                  list the sessions
+  status, refresh, forget ID
+  headers, request ID   use a session (--url URL)
+
+Run it yourself
+  init                  create the state directory
+  serve                 run in the foreground, by default on 127.0.0.1:8766
+
+Flags go before the argument. galleton COMMAND --help lists them.
+`
+
+// updateRequired tells the program that ran up to bring a newer Galleton.
+const updateRequired = 3
+
+var errUpdateRequired = errors.New("the installed Galleton is older than --min-version")
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
 		fmt.Fprintln(os.Stderr, "galleton:", err)
+		if errors.Is(err, errUpdateRequired) {
+			os.Exit(updateRequired)
+		}
 		os.Exit(1)
 	}
 }
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
-		fmt.Println("Galleton " + core.Version + "\n\nCommands: init, serve, shutdown, connect, status, list, refresh, forget, headers, request, providers, pause, resume, version\n\nFlags follow the command, BEFORE positional IDs.\n  galleton init --dir ./state\n  galleton serve --dir ./state --config ./adapters.json\n  galleton connect --dir ./state account < credentials.json\n  galleton connect --dir ./state --provider vinted --cookies cookies.txt account\n  galleton status --dir ./state account\n  galleton pause --dir ./state --seconds 900 vinted\n\nserve --pause PROVIDER=SECONDS (repeatable) starts with that provider paused,\nbefore the first renewal scan. Like the pause command it only extends a saved\npause and survives a restart.\n\nconnect --cookies reads a cookie export: Netscape cookies.txt, Cookie-Editor\nor EditThisCookie JSON, or a Cookie header. The format is detected; override\nit with --format.\n\nThe daemon listens on 127.0.0.1:8766. See README.md for adapters and SDKs.")
+		fmt.Print("Galleton " + core.Version + "\n\n" + usage)
 		return nil
 	}
 	if args[0] == "version" {
@@ -40,7 +85,10 @@ func run(args []string) error {
 	f.SetOutput(os.Stderr)
 	dir := f.String("dir", core.DefaultDir(), "private state directory")
 	addr := f.String("listen", "127.0.0.1:8766", "daemon loopback listen address")
-	base := f.String("api", "http://127.0.0.1:8766", "daemon URL")
+	base := f.String("api", "", "daemon URL (default: the running daemon of --dir)")
+	idle := f.Duration("idle-timeout", 10*time.Minute, "stop after this long without API calls; serve runs on unless this is set (up, serve)")
+	managed := f.Bool("managed", false, "let up replace this daemon with a newer version; up and the service set it (serve)")
+	minVersion := f.String("min-version", "", "exit with status 3 if this Galleton is older (up)")
 	config := f.String("config", "", "provider configuration JSON (serve)")
 	rawURL := f.String("url", "", "upstream URL (headers or request)")
 	method := f.String("method", "GET", "upstream method (request)")
@@ -54,10 +102,42 @@ func run(args []string) error {
 	seconds := f.Int("seconds", 0, "pause length in seconds, 1-86400 (pause)")
 	var startPauses pauseFlags
 	f.Var(&startPauses, "pause", "start with a provider paused, as PROVIDER=SECONDS (1-86400); repeatable (serve)")
-	if err := f.Parse(args[1:]); err != nil {
+	command, rest := args[0], args[1:]
+	if command == "service" && len(rest) > 0 {
+		command, rest = "service "+rest[0], rest[1:]
+	}
+	if err := f.Parse(rest); err != nil {
 		return err
 	}
-	switch args[0] {
+	idleSet := false
+	f.Visit(func(set *flag.Flag) { idleSet = idleSet || set.Name == "idle-timeout" })
+	if *idle <= 0 {
+		return errors.New("--idle-timeout must be positive")
+	}
+	ctx := context.Background()
+	switch command {
+	case "up":
+		if *minVersion != "" && launch.Older(core.Version, *minVersion) {
+			return errUpdateRequired
+		}
+		endpoint, err := launch.Up(ctx, *dir, *idle)
+		if err != nil {
+			return err
+		}
+		return printJSON(endpoint)
+	case "service install":
+		endpoint, err := launch.InstallService(ctx, *dir)
+		if err != nil {
+			return err
+		}
+		return printJSON(endpoint)
+	case "service remove":
+		if err := launch.RemoveService(ctx, *dir); err != nil {
+			return err
+		}
+		return printJSON(map[string]bool{"installed": false})
+	case "service status":
+		return printJSON(map[string]bool{"installed": launch.ServiceInstalled(*dir)})
 	case "init":
 		if err := core.Init(*dir); err != nil {
 			return err
@@ -81,6 +161,7 @@ func run(args []string) error {
 			return err
 		}
 		defer vault.Close()
+		launch.Unpublish(*dir)
 		manager, err := core.NewManager(vault, cfg)
 		if err != nil {
 			return err
@@ -95,13 +176,21 @@ func run(args []string) error {
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()
-		srv, err := core.NewServer(*addr, core.HandlerWithShutdown(manager, token, stop))
+		calls := &activity{}
+		srv, err := core.NewServer(*addr, calls.track(core.HandlerWithShutdown(manager, token, stop)))
 		if err != nil {
 			return err
 		}
 		listener, err := net.Listen("tcp", *addr)
 		if err != nil {
 			return err
+		}
+		// Other programs find the daemon here, whatever port it got.
+		if err := launch.Publish(*dir, launch.Published{URL: "http://" + listener.Addr().String(), Managed: *managed}); err != nil {
+			return err
+		}
+		if idleSet {
+			go calls.stopWhenIdle(ctx, *idle, stop)
 		}
 		// Handle platform termination signals as well as Ctrl-C.
 		registerTerminate(stop)
@@ -115,6 +204,7 @@ func run(args []string) error {
 		case err = <-serveDone:
 		case <-ctx.Done():
 		}
+		launch.Unpublish(*dir)
 		manager.BeginShutdown()
 		cancelScheduler()
 		// No new requests; wait for complete renewal/persistence before closing the vault.
@@ -134,11 +224,16 @@ func run(args []string) error {
 		}
 		return nil
 	}
-	c, err := client.FromDir(*base, *dir)
+	var c *client.Client
+	var err error
+	if *base == "" {
+		_, c, err = launch.Find(ctx, *dir)
+	} else {
+		c, err = client.FromDir(*base, *dir)
+	}
 	if err != nil {
 		return err
 	}
-	ctx := context.Background()
 	var out any
 	if args[0] == "list" {
 		out, err = c.List(ctx)
@@ -149,10 +244,20 @@ func run(args []string) error {
 		out, err = c.Providers(ctx)
 	} else {
 		if f.NArg() != 1 {
-			return errors.New("provide one session ID (or provider name) after all flags")
+			return errors.New("this command needs one argument after its flags; see galleton help")
 		}
 		id := f.Arg(0)
 		switch args[0] {
+		case "register":
+			out, err = register(ctx, c, id, *replace)
+		case "unregister":
+			err = c.Unregister(ctx, id)
+			out = map[string]bool{"deleted": err == nil}
+		case "adopt":
+			var from string
+			if from, err = filepath.Abs(id); err == nil {
+				out, err = c.Adopt(ctx, from)
+			}
 		case "pause":
 			out, err = c.Pause(ctx, id, *seconds)
 		case "resume":
@@ -214,9 +319,81 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	return printJSON(out)
+}
+
+func printJSON(out any) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(out)
+}
+
+// activity lets a daemon that a program started stop once nobody uses it.
+type activity struct {
+	open atomic.Int64 // calls being answered
+	last atomic.Int64 // when the latest call ended, in Unix nanoseconds
+}
+
+func (a *activity) track(next http.Handler) http.Handler {
+	a.last.Store(time.Now().UnixNano())
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		a.open.Add(1)
+		defer func() { a.last.Store(time.Now().UnixNano()); a.open.Add(-1) }()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (a *activity) stopWhenIdle(ctx context.Context, limit time.Duration, stop func()) {
+	for {
+		left := limit
+		if a.open.Load() == 0 {
+			left = time.Until(time.Unix(0, a.last.Load()).Add(limit))
+		}
+		if left <= 0 {
+			stop()
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(left):
+		}
+	}
+}
+
+// register reads one provider, or a configuration file with several.
+func register(ctx context.Context, c *client.Client, path string, replace bool) (any, error) {
+	var source io.Reader = os.Stdin
+	if path != "-" {
+		file, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer file.Close()
+		source = file
+	}
+	raw, err := io.ReadAll(io.LimitReader(source, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	var file struct {
+		Providers []client.ProviderConfig `json:"providers"`
+	}
+	if json.Unmarshal(raw, &file) != nil {
+		return nil, errors.New("register reads one provider, or an object with a providers list")
+	}
+	if file.Providers == nil {
+		file.Providers = []client.ProviderConfig{raw}
+	}
+	out := []client.Provider{}
+	for _, p := range file.Providers {
+		provider, err := c.Register(ctx, p, replace)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, provider)
+	}
+	return out, nil
 }
 
 // readCredentials decodes one credentials JSON object from path, or stdin.

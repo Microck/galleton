@@ -1,6 +1,6 @@
 # Security model and release status
 
-Galleton 0.1.0 is a new implementation. Local tests are not a security audit, production operating history, or proof of compatibility with any live service. No real user credentials were used during verification.
+Galleton is a young implementation. Local tests are not a security audit, production operating history, or proof of compatibility with any live service. No real user credentials were used during verification.
 
 ## Intended use
 
@@ -12,9 +12,13 @@ One state directory belongs to one trusted application/OS-user boundary. A local
 
 The listener is restricted to literal loopback IPs. Every endpoint requires the local bearer token. Browser Origin/fetch-metadata requests are denied, CORS is not enabled, and literal loopback Host validation limits DNS-rebinding access. This is not a defense against malicious code already running as the same OS user.
 
+Every program that shares the daemon has the same token, so it can use the sessions of the others, register providers and change them. The OS user is the security boundary, as it is for files that these programs would otherwise keep themselves. A program that must not have this access needs its own OS user. A separate `--dir` keeps sessions apart by habit, not by force.
+
+`galleton up` and `serve` publish the daemon's address in the state directory, and the daemon removes it when it stops. `up` and the CLI trust the address only while a daemon holds the directory's lock, and the Go and TypeScript clients compare it before every call, so the token is not sent to a program that got the daemon's old port. One gap remains: after a crash, a client that was already open can still find the old address. SDK downloads need HTTPS and must match the SHA-256 that the calling program pinned; otherwise nothing is installed or run. A daemon started by `up` gets only the environment it needs, not the secrets of the program that started it.
+
 Trusted provider configuration restricts upstream origins. HTTPS and certificate verification are required except explicitly enabled loopback HTTP test providers. Credentials are not sent through environment proxies, redirects, arbitrary URL templates, or a client-supplied Host header. The daemon's own API token is not forwarded upstream.
 
-An adapter may opt into one explicit egress proxy (`http`, `https`, `socks5`, `socks5h`). It is then the only route for that provider: when the proxy is unreachable or refuses, the call fails, and nothing is retried over a direct connection. A proxy sees the destination host, and for plain-HTTP loopback test providers the full request. Proxy credentials are accepted only through an environment variable named by `proxy_env`, never in the configuration file; the proxy URL is not logged and not returned by the API. A missing proxy variable stops startup instead of disabling the proxy.
+An adapter may opt into one explicit egress proxy (`http`, `https`, `socks5`, `socks5h`). It is then the only route for that provider: when the proxy is unreachable or refuses, the call fails, and nothing is retried over a direct connection. A proxy sees the destination host, and for plain-HTTP loopback test providers the full request. Proxy credentials are accepted through an environment variable named by `proxy_env` or in a registered provider, which is stored encrypted, but never in the configuration file. The proxy URL is not logged and not returned by the API. A missing proxy variable stops startup instead of disabling the proxy.
 
 Cookie scope stays tied to the allowlist. An adapter-declared `cookie_domain` shares cookies set for exactly that domain among listed origins inside it; no unlisted host receives them, and other parent-domain cookies are still narrowed to the issuing origin. `protected_cookies` can only be replaced by a successful renewal response, so a managed request that lands on a guest page cannot overwrite session tokens. With `require_set_cookie`, a renewal must replace every protected cookie it held; otherwise the session stops rather than replay a refresh cookie the provider may have consumed.
 
@@ -38,7 +42,7 @@ OS file locks exclude a second writer. Per-profile locks serialize renewal and m
 - Managed requests are buffered, not streaming, and the daemon never retries them. Adapters may raise buffering to 64 MiB per request and response; with base64 and JSON encoding one in-flight call can hold about four times that, and calls of different sessions run concurrently. With `keep_alive`, Go's transport may resend an idempotent request (GET, HEAD, OPTIONS, or one carrying `Idempotency-Key`) once when the server closed a reused connection without answering. Renewals never use pooled connections. Streaming downloads, WebSockets, and browser automation are outside this release.
 - Provider pauses are saved encrypted in the state directory and survive a restart. The pacing schedule lives in memory, so the first call after a restart is not spaced from the last call before it.
 - A malformed response may contain a replacement refresh credential but not a usable access token. A parseable replacement is retained, and the session is blocked for adapter review instead of discarding it.
-- The Rust SDK was not compiled in the local preparation environment. Check its actual CI result. User-startup installers were supplied but not executed; their presence is not evidence of operational validation.
+- The Rust SDK was not compiled in the local preparation environment. Check its actual CI result.
 - Local tests used an older installed Go toolchain. Build deployment binaries using a currently supported and patched release and perform dependency/security review on the target platform.
 
 ## Handling terminal states

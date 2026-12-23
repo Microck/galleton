@@ -1,4 +1,3 @@
-/** Server-side client for an authenticated, loopback-only Galleton daemon. */
 export interface ImportCookie {
     name: string;
     value: string;
@@ -47,6 +46,42 @@ export interface ProviderInfo {
     proxied: boolean;
     paused_until?: string;
 }
+/** One published version, as in the galleton.json of its GitHub release. Keep
+ *  that file in your repository, so your program only ever runs that build. */
+export interface Release {
+    version: string;
+    files: Record<string, {
+        url: string;
+        sha256: string;
+    }>;
+}
+/** A provider in the format of docs/ADAPTERS.md. */
+export type ProviderConfig = {
+    name: string;
+} & Record<string, unknown>;
+export interface OpenOptions {
+    /** Downloaded when this user has no Galleton yet, or only an older one.
+     *  Required unless executable is set. */
+    release?: Release;
+    /** Used instead of a download, for programs that ship Galleton. */
+    executable?: string;
+    /** Registered on every open; repeating one changes nothing. */
+    providers?: ProviderConfig[];
+    /** Allows changing a provider that saved sessions already use. */
+    replace?: boolean;
+    /** State directory. Leave it out to share the user's daemon. */
+    dir?: string;
+    timeoutMs?: number;
+}
+/** Sessions that stayed carry a reason: provider_not_registered,
+ *  provider_differs, id_in_use or session_limit. */
+export interface Adoption {
+    adopted: string[];
+    kept: {
+        id: string;
+        reason: string;
+    }[];
+}
 export declare class GalletonError extends Error {
     readonly code: string;
     readonly status: number;
@@ -69,15 +104,28 @@ export declare class ManagedResponse {
     text(): string;
     json<T = unknown>(): T;
 }
+/** The state directory that all programs of a user share. Matches Go's os.UserConfigDir. */
+export declare function defaultDir(): string;
 export declare class Galleton {
-    private readonly base;
-    private readonly token;
+    private base;
+    private token;
     private readonly timeoutMs;
+    /** Set by open: how to reach the daemon again after it stopped or moved. */
+    private shared?;
+    /** Connects to the user's shared daemon. Installs and starts Galleton if needed
+     *  and registers the given providers. The daemon stops when nobody calls it for
+     *  a while; the client then starts it again by itself. */
+    static open(options: OpenOptions): Promise<Galleton>;
     constructor(options: {
         token: string;
         baseURL?: string;
         timeoutMs?: number;
     });
+    private use;
+    /** Whether the daemon stopped, as it does when idle, or listens elsewhere now.
+     *  Another program may have its old port, and must not be sent the token. */
+    private moved;
+    private send;
     private call;
     connect(id: string, credentials: Credentials): Promise<SessionStatus>;
     status(id: string): Promise<SessionStatus>;
@@ -86,6 +134,15 @@ export declare class Galleton {
     headers(id: string, url: string): Promise<Record<string, string>>;
     capture(id: string, url: string, setCookie: string[]): Promise<SessionStatus>;
     forget(id: string): Promise<void>;
+    /** Adds or updates a provider in the running daemon. If saved sessions use it,
+     *  another credential definition or proxy fails with provider_conflict unless
+     *  replace is set. */
+    register(provider: ProviderConfig, replace?: boolean): Promise<ProviderInfo>;
+    /** Removes a registered provider that no session uses. */
+    unregister(provider: string): Promise<void>;
+    /** Moves the sessions of another state directory here, without a new login.
+     *  Register their provider first and stop the daemon that uses the directory. */
+    adopt(dir: string): Promise<Adoption>;
     providers(): Promise<ProviderInfo[]>;
     /** Pauses managed requests and renewals for a provider; only extends an existing pause. */
     pause(provider: string, seconds: number): Promise<{

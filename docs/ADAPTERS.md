@@ -1,16 +1,19 @@
 # Adapter reference
 
-Provider configurations are trusted, startup-time operator data. The local API cannot install or modify an adapter.
+A provider configuration is trusted: it decides which sites receive a login. It reaches the daemon in one of two ways, in the same format:
+
+- **Registered.** A program sends it to the running daemon with `PUT /v1/providers/{name}`, `galleton register FILE` or an SDK's `open`. See [Registered providers](#registered-providers).
+- **Configuration file.** `serve --config FILE` reads `{"providers": [...]}` at startup, by default from `adapters.json` in the state directory. These cannot be changed through the API and win over a registered provider of the same name.
 
 ## Common fields
 
 | Field | Meaning |
 |---|---|
 | `name` | 1–64 ASCII letters, digits, `_`, or `-`. |
-| `kind` | `oauth2` or `http`. |
+| `kind` | `oauth2`, `http` or `static`. |
 | `origins` | Exact HTTP(S) origins, including nondefault ports. No paths, query, wildcards, URL credentials, or fragments. All listed origins are trusted credential destinations. |
-| `refresh_url` | Absolute URL on one of those origins. Keep secrets out of the URL. |
-| `refresh_interval_seconds` | Required, 1–2592000. Upper bound between successful renewals, not an override of token lifetime. |
+| `refresh_url` | Not for `static`. Absolute URL on one of those origins. Keep secrets out of the URL. |
+| `refresh_interval_seconds` | Required except for `static`, 1–2592000. Upper bound between successful renewals, not an override of token lifetime. |
 | `refresh_before_seconds` | Default 60. Proactive expiry margin, capped at 20% of the remaining lifetime for short-lived tokens/cookies. |
 | `timeout_seconds` | Default 20, range 1–120, per upstream operation. |
 | `retry_safe` | Default false. Explicitly permits retrying ambiguous network/5xx refresh failures. Use only when the provider's refresh operation safely permits replay. Being an HTTP GET alone is not proof. |
@@ -33,6 +36,33 @@ The next refresh is the earliest of the configured interval, an access-token exp
 The refresh endpoint and all resource destinations must be allowlisted. Redirects are not followed. Cookies are scoped more narrowly than browser Domain semantics: they remain on the exact issuing origin, even when the server sets a parent `Domain`, unless that `Domain` equals the adapter's declared `cookie_domain`. Bearer access tokens may be sent to any explicitly listed origin; never mix unrelated providers or untrusted destinations in one adapter.
 
 A change to any field invalidates sessions imported under the old configuration (`configuration_error`), with one exception: `proxy`, `proxy_env`, `keep_alive`, `min_interval_ms`, `max_request_body_bytes`, `max_response_body_bytes` and `block_signatures` describe egress and pacing, not what a credential means or where it may go, so changing them keeps existing sessions.
+
+## Registered providers
+
+```http
+PUT /v1/providers/shop
+{"provider": {"name": "shop", "kind": "static", "origins": ["https://shop.example.com"]}, "replace": false}
+```
+
+The daemon keeps registered providers encrypted in the state directory, so they survive a restart. Up to 128 fit. Registering the same definition again changes nothing, so a program can do it on every start.
+
+An update applies at once. If saved sessions use the provider and the update changes what a credential means (see the exception above) or its `proxy`, it fails with `provider_conflict` unless `replace` is true. With `replace`, sessions imported under another credential definition stop as `configuration_error` until they are connected again.
+
+`proxy` may contain a user name and password here, because the definition is stored encrypted. `proxy_env` and `client_secret_env` are refused: the shared daemon does not have the environment of the program that registers.
+
+`DELETE /v1/providers/{name}` removes a registered provider that no session uses.
+
+### Adopting an existing state directory
+
+`POST /v1/adopt {"dir": "/path"}` or `galleton adopt DIR` moves the sessions and pauses of another state directory into the running daemon. Stop the daemon that uses that directory and register the providers first. A session moves only if its provider has the same credential definition here; the answer lists the others under `kept` with a reason: `provider_not_registered`, `provider_differs`, `id_in_use` or `session_limit`. Repeating an interrupted call finishes it.
+
+## Static sessions
+
+```json
+{"name": "shop", "kind": "static", "origins": ["https://shop.example.com"]}
+```
+
+For a login that nothing can renew, such as a long-lived cookie or an API key in a cookie. The daemon keeps it encrypted, attaches it to requests and saves the cookies the site replaces. It never contacts the site by itself. A forced refresh fails with `reauth_required`.
 
 ## Standard OAuth refresh
 
@@ -124,7 +154,7 @@ A `Set-Cookie` deletion is accepted and honored, but a deletion alone does not p
 
 ### Egress proxy
 
-`proxy` routes every upstream call of the provider (renewals and managed requests) through one proxy: `http://`, `https://`, `socks5://` or `socks5h://`, with an explicit port for SOCKS. Both SOCKS schemes send the host name to the proxy; the daemon does not resolve provider names locally. Proxy credentials are rejected in the configuration file. Put a credentialed URL in an environment variable and name it with `proxy_env`; startup fails when that variable is missing.
+`proxy` routes every upstream call of the provider (renewals and managed requests) through one proxy: `http://`, `https://`, `socks5://` or `socks5h://`, with an explicit port for SOCKS. Both SOCKS schemes send the host name to the proxy; the daemon does not resolve provider names locally. A registered provider may put credentials in `proxy`. The configuration file may not: put a credentialed URL in an environment variable and name it with `proxy_env`. Startup fails when that variable is missing.
 
 The proxy is the only route. Environment proxy variables are ignored, and when the proxy refuses or cannot be reached, the call fails before any credential leaves; a renewal waits for backoff (`retry_later`). There is no direct-connection fallback. The proxy URL never appears in errors, logs or the provider listing, which only reports `"proxied": true`.
 

@@ -21,8 +21,8 @@ The Go suite also covers concurrent refresh coordination, terminal provider refu
 
 ## Remote verification
 
-The workflow tests Go on Linux, macOS, and Windows, SDK/integration behavior, and Rust separately. A configured job is not a completed result: inspect the PR's current checks and review comments for the latest commit. The Rust toolchain was unavailable locally.
+The workflow tests Go on Linux, macOS, and Windows, SDK/integration behavior, and Rust separately. It also installs, uses and removes the login service on each of the three systems with `tests/service.py`, and builds the release files. A configured job is not a completed result: inspect the PR's current checks and review comments for the latest commit. The Rust toolchain was unavailable locally.
 
 ## Not established
 
-No live-provider compatibility, indefinite authorization, independent security audit, long-term production reliability, physical power-loss durability, or successful OS startup-installer execution is claimed. No package registry publication or release approval is implied by passing tests. Historical generated archives and test logs are not committed; tests are reproducible from source.
+No live-provider compatibility, indefinite authorization, independent security audit, long-term production reliability, physical power-loss durability, or service behavior across a real logout and reboot is claimed. No package registry publication or release approval is implied by passing tests. Historical generated archives and test logs are not committed; tests are reproducible from source.

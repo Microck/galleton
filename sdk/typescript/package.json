@@ -1,6 +1,6 @@
 {
   "name": "galleton",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Server-side TypeScript and JavaScript client for the local Galleton session daemon",
   "type": "module",
   "main": "./dist/index.js",
@@ -37,6 +37,7 @@
     "url": "https://github.com/Microck/galleton/issues"
   },
   "devDependencies": {
+    "@types/node": "20.19.43",
     "typescript": "5.8.3"
   },
   "publishConfig": {

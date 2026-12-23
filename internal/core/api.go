@@ -25,7 +25,6 @@ func Handler(m *Manager, apiToken string) http.Handler {
 // authenticated response has been written.
 func HandlerWithShutdown(m *Manager, apiToken string, shutdown func()) http.Handler {
 	expected := sha256.Sum256([]byte("Bearer " + apiToken))
-	requestLimit := m.requestEnvelopeLimit()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Pragma", "no-cache")
@@ -74,9 +73,50 @@ func HandlerWithShutdown(m *Manager, apiToken string, shutdown func()) http.Hand
 				go shutdown()
 				return
 			}
+		case "adopt":
+			if len(path) == 2 && r.Method == "POST" {
+				var in struct {
+					Dir string `json:"dir"`
+				}
+				if !decodeBody(w, r, &in) {
+					return
+				}
+				if result, err := m.Adopt(in.Dir); err != nil {
+					writeError(w, err)
+				} else {
+					writeJSON(w, 200, result)
+				}
+				return
+			}
 		case "providers":
 			if len(path) == 2 && r.Method == "GET" {
 				writeJSON(w, 200, map[string]any{"providers": m.Providers()})
+				return
+			}
+			if len(path) == 3 {
+				var result any
+				var err error
+				switch r.Method {
+				case "PUT":
+					var in struct {
+						Provider Provider `json:"provider"`
+						Replace  bool     `json:"replace"`
+					}
+					if !decodeBody(w, r, &in) {
+						return
+					}
+					result, err = m.Register(path[2], in.Provider, in.Replace)
+				case "DELETE":
+					err = m.Unregister(path[2])
+					result = map[string]bool{"deleted": err == nil}
+				default:
+					err = problem(405, "method_not_allowed", "Use PUT to register or DELETE to remove a provider.")
+				}
+				if err != nil {
+					writeError(w, err)
+				} else {
+					writeJSON(w, 200, result)
+				}
 				return
 			}
 			if len(path) == 4 && path[3] == "pause" {
@@ -165,7 +205,7 @@ func HandlerWithShutdown(m *Manager, apiToken string, shutdown func()) http.Hand
 					result, err = m.Capture(id, in.URL, in.SetCookie)
 				case "request":
 					var in RequestInput
-					if !decodeBodyLimit(w, r, &in, requestLimit) {
+					if !decodeBodyLimit(w, r, &in, m.requestEnvelopeLimit()) {
 						return
 					}
 					result, err = m.Request(id, in)

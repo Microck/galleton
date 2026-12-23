@@ -16,15 +16,20 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Microck/galleton/cookiefile"
 )
 
 type Client struct {
+	mu    sync.Mutex // guards base and token, which change if the daemon restarts
 	base  string
 	token string
 	http  *http.Client
+	// Set by Open: how to reach the daemon again after it stopped or moved.
+	dir string
+	up  func(context.Context) (url, token string, err error)
 }
 type Error struct {
 	Code    string `json:"code"`
@@ -96,8 +101,7 @@ func New(baseURL, token string) (*Client, error) {
 	if err != nil || u.Scheme != "http" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" && u.Path != "/" {
 		return nil, errors.New("Galleton URL must be a plain loopback HTTP origin")
 	}
-	ip := net.ParseIP(u.Hostname())
-	if ip == nil || !ip.IsLoopback() {
+	if !loopback(u) {
 		return nil, errors.New("Galleton client only supports literal loopback addresses")
 	}
 	token = strings.TrimSpace(token)
@@ -105,6 +109,10 @@ func New(baseURL, token string) (*Client, error) {
 		return nil, errors.New("a local API token is required")
 	}
 	return &Client{base: strings.TrimRight(baseURL, "/"), token: token, http: &http.Client{Timeout: 5 * time.Minute, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+}
+func loopback(u *url.URL) bool {
+	ip := net.ParseIP(u.Hostname())
+	return ip != nil && ip.IsLoopback()
 }
 func FromDir(baseURL, dir string) (*Client, error) {
 	b, err := os.ReadFile(filepath.Join(dir, "api.token"))
@@ -133,6 +141,60 @@ func idPath(id string) (string, error) {
 		return "", err
 	}
 	return "/v1/sessions/" + id, nil
+}
+
+// Version is the version of the running daemon.
+func (c *Client) Version(ctx context.Context) (string, error) {
+	var out struct {
+		Version string `json:"version"`
+	}
+	err := c.call(ctx, "GET", "/v1/health", nil, &out)
+	return out.Version, err
+}
+
+// Register adds or updates a provider in the running daemon. Repeating it
+// changes nothing. If saved sessions use the provider, another credential
+// definition or proxy fails with provider_conflict unless replace is set.
+func (c *Client) Register(ctx context.Context, provider ProviderConfig, replace bool) (Provider, error) {
+	var out Provider
+	var named struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(provider, &named); err != nil {
+		return out, errors.New("invalid provider JSON")
+	}
+	if err := checkName(named.Name, "provider name"); err != nil {
+		return out, err
+	}
+	err := c.call(ctx, "PUT", "/v1/providers/"+named.Name, map[string]any{"provider": provider, "replace": replace}, &out)
+	return out, err
+}
+
+// Unregister removes a registered provider that no session uses.
+func (c *Client) Unregister(ctx context.Context, provider string) error {
+	if err := checkName(provider, "provider name"); err != nil {
+		return err
+	}
+	return c.call(ctx, "DELETE", "/v1/providers/"+provider, nil, nil)
+}
+
+// Adoption lists the sessions that moved and those that stayed, with a reason:
+// provider_not_registered, provider_differs, id_in_use or session_limit.
+type Adoption struct {
+	Adopted []string `json:"adopted"`
+	Kept    []struct {
+		ID     string `json:"id"`
+		Reason string `json:"reason"`
+	} `json:"kept"`
+}
+
+// Adopt moves the sessions of another Galleton state directory into this
+// daemon, without a new login. Register their provider first, and stop the
+// daemon that uses the directory. Repeating an interrupted call finishes it.
+func (c *Client) Adopt(ctx context.Context, dir string) (Adoption, error) {
+	var out Adoption
+	err := c.call(ctx, "POST", "/v1/adopt", map[string]string{"dir": dir}, &out)
+	return out, err
 }
 
 // Providers lists configured providers without secrets or proxy URLs.
@@ -177,13 +239,20 @@ func (c *Client) call(ctx context.Context, method, path string, in, out any) err
 			return err
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.base+path, bytes.NewReader(body))
-	if err != nil {
-		return err
+	if c.up != nil && c.moved() {
+		if err := c.reopen(ctx); err != nil {
+			return err
+		}
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.http.Do(req)
+	resp, err := c.send(ctx, method, path, body)
+	var dial *net.OpError
+	if c.up != nil && errors.As(err, &dial) && dial.Op == "dial" {
+		// The daemon crashed. Nothing was sent, so the call can be made again.
+		if err := c.reopen(ctx); err != nil {
+			return err
+		}
+		resp, err = c.send(ctx, method, path, body)
+	}
 	if err != nil {
 		return errors.New("galleton daemon is unavailable or the local request timed out")
 	}
@@ -211,6 +280,41 @@ func (c *Client) call(ctx context.Context, method, path string, in, out any) err
 		}
 	}
 	return nil
+}
+
+// moved reports whether the daemon stopped, as it does when idle, or listens
+// elsewhere now. Another program may have its old port, and must not be sent
+// the token.
+func (c *Client) moved() bool {
+	raw, err := os.ReadFile(filepath.Join(c.dir, "endpoint.json"))
+	var published struct {
+		URL string `json:"url"`
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return err != nil || json.Unmarshal(raw, &published) != nil || published.URL != c.base
+}
+func (c *Client) reopen(ctx context.Context) error {
+	base, token, err := c.up(ctx)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.base, c.token = strings.TrimRight(base, "/"), strings.TrimSpace(token)
+	return nil
+}
+func (c *Client) send(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
+	c.mu.Lock()
+	base, token := c.base, c.token
+	c.mu.Unlock()
+	req, err := http.NewRequestWithContext(ctx, method, base+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	return c.http.Do(req)
 }
 func (c *Client) Connect(ctx context.Context, id string, in Credentials) (Metadata, error) {
 	var out Metadata

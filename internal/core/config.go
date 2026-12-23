@@ -89,117 +89,142 @@ func (p *Provider) allowed(raw string) (*url.URL, error) {
 func compileProviders(c Config) (map[string]*Provider, error) {
 	out := make(map[string]*Provider)
 	for _, original := range c.Providers {
-		p := original
-		if err := checkID(p.Name); err != nil {
-			return nil, fmt.Errorf("invalid provider name: %w", err)
+		p, err := compileProvider(original, false)
+		if err != nil {
+			return nil, err
 		}
 		if _, exists := out[p.Name]; exists {
 			return nil, errors.New("duplicate provider name")
 		}
-		if p.Kind != "http" && p.Kind != "oauth2" {
-			return nil, fmt.Errorf("provider %s: kind must be http or oauth2", p.Name)
-		}
-		if len(p.Origins) == 0 || len(p.Origins) > 32 {
-			return nil, errors.New("a provider needs 1–32 explicit origins")
-		}
-		p.Origins = append([]string(nil), p.Origins...)
-		seen := map[string]bool{}
-		for i, o := range p.Origins {
-			u, origin, err := canonicalURL(o)
-			if err != nil {
-				return nil, err
-			}
-			if u.Path != "" && u.Path != "/" || u.RawQuery != "" {
-				return nil, errors.New("origins cannot include a path or query")
-			}
-			if seen[origin] {
-				return nil, errors.New("duplicate provider origin")
-			}
-			seen[origin] = true
-			p.Origins[i] = origin
-		}
-		if _, err := p.allowed(p.RefreshURL); err != nil {
-			return nil, fmt.Errorf("provider %s refresh URL: %w", p.Name, err)
-		}
-		if p.RefreshIntervalSeconds < 1 || p.RefreshIntervalSeconds > 86400*30 {
-			return nil, errors.New("refresh_interval_seconds must be 1–2592000")
-		}
-		if p.RefreshBeforeSeconds == 0 {
-			p.RefreshBeforeSeconds = 60
-		}
-		if p.RefreshBeforeSeconds < 0 || p.RefreshBeforeSeconds > 86400 {
-			return nil, errors.New("invalid refresh_before_seconds")
-		}
-		if p.TimeoutSeconds == 0 {
-			p.TimeoutSeconds = 20
-		}
-		if p.TimeoutSeconds < 1 || p.TimeoutSeconds > 120 {
-			return nil, errors.New("timeout_seconds must be 1–120")
-		}
-		if p.Kind == "oauth2" {
-			if p.RefreshMethod != "" || len(p.RefreshHeaders) > 0 || p.BodyFormat != "" || len(p.Body) > 0 || p.Response != (ResponseMapping{}) {
-				return nil, errors.New("oauth2 uses its standard request and response; use kind http for custom flows")
-			}
-			if p.ClientAuth == "" {
-				p.ClientAuth = "none"
-			}
-			if p.ClientAuth != "none" && p.ClientAuth != "basic" && p.ClientAuth != "body" {
-				return nil, errors.New("invalid client_auth")
-			}
-			if p.ClientAuth != "none" && (p.ClientID == "" || p.ClientSecretEnv == "") {
-				return nil, errors.New("confidential OAuth clients need client_id and client_secret_env")
-			}
-			if p.ClientSecretEnv != "" {
-				p.secret = os.Getenv(p.ClientSecretEnv)
-				if p.secret == "" {
-					return nil, fmt.Errorf("provider %s: client secret environment variable is missing", p.Name)
-				}
-			}
-		} else {
-			if p.RefreshMethod == "" {
-				p.RefreshMethod = "POST"
-			}
-			if p.RefreshMethod != "POST" && p.RefreshMethod != "GET" {
-				return nil, errors.New("refresh_method must be GET or POST")
-			}
-			if p.BodyFormat == "" {
-				p.BodyFormat = "none"
-			}
-			if p.BodyFormat != "none" && p.BodyFormat != "form" && p.BodyFormat != "json" {
-				return nil, errors.New("body_format must be none, form or json")
-			}
-			if p.BodyFormat == "none" && len(p.Body) > 0 || p.RefreshMethod == "GET" && p.BodyFormat != "none" {
-				return nil, errors.New("request body configuration conflicts with refresh method")
-			}
-			for _, pointer := range []string{p.Response.AccessToken, p.Response.RefreshToken, p.Response.ExpiresIn, p.Response.ExpiresAt, p.Response.Success} {
-				if pointer != "" && !strings.HasPrefix(pointer, "/") {
-					return nil, errors.New("response selectors must be RFC 6901 JSON pointers starting with /")
-				}
-			}
-			for k, v := range p.RefreshHeaders {
-				if forbiddenHeader(k) || strings.EqualFold(k, "Cookie") || !validHeader(k, v) {
-					return nil, errors.New("invalid refresh header")
-				}
-			}
-		}
-		if err := compileScope(&p); err != nil {
-			return nil, fmt.Errorf("provider %s: %w", p.Name, err)
-		}
-		if err := compileEgress(&p); err != nil {
-			return nil, fmt.Errorf("provider %s: %w", p.Name, err)
-		}
-		// Egress, pacing, size limits and block signatures do not change what a
-		// stored credential means or where it may be sent; changing them does
-		// not invalidate sessions. Every other field does.
-		hashable := p
-		hashable.Proxy, hashable.ProxyEnv, hashable.KeepAlive, hashable.MinIntervalMS = "", "", false, 0
-		hashable.MaxRequestBodyBytes, hashable.MaxResponseBodyBytes, hashable.BlockSignatures = 0, 0, nil
-		raw, _ := json.Marshal(hashable)
-		sum := sha256.Sum256(raw)
-		p.hash = hex.EncodeToString(sum[:])
-		out[p.Name] = &p
+		out[p.Name] = p
 	}
 	return out, nil
+}
+
+// compileProvider validates one provider. registered marks one that a program
+// supplied through the API; those are stored encrypted, so their proxy URL may
+// carry credentials.
+func compileProvider(p Provider, registered bool) (*Provider, error) {
+	if err := checkID(p.Name); err != nil {
+		return nil, fmt.Errorf("invalid provider name: %w", err)
+	}
+	if p.Kind != "http" && p.Kind != "oauth2" && p.Kind != "static" {
+		return nil, fmt.Errorf("provider %s: kind must be http, oauth2 or static", p.Name)
+	}
+	if len(p.Origins) == 0 || len(p.Origins) > 32 {
+		return nil, errors.New("a provider needs 1–32 explicit origins")
+	}
+	p.Origins = append([]string(nil), p.Origins...)
+	seen := map[string]bool{}
+	for i, o := range p.Origins {
+		u, origin, err := canonicalURL(o)
+		if err != nil {
+			return nil, err
+		}
+		if u.Path != "" && u.Path != "/" || u.RawQuery != "" {
+			return nil, errors.New("origins cannot include a path or query")
+		}
+		if seen[origin] {
+			return nil, errors.New("duplicate provider origin")
+		}
+		seen[origin] = true
+		p.Origins[i] = origin
+	}
+	if p.TimeoutSeconds == 0 {
+		p.TimeoutSeconds = 20
+	}
+	if p.TimeoutSeconds < 1 || p.TimeoutSeconds > 120 {
+		return nil, errors.New("timeout_seconds must be 1–120")
+	}
+	if err := compileRenewal(&p); err != nil {
+		return nil, err
+	}
+	if err := compileScope(&p); err != nil {
+		return nil, fmt.Errorf("provider %s: %w", p.Name, err)
+	}
+	if err := compileEgress(&p, registered); err != nil {
+		return nil, fmt.Errorf("provider %s: %w", p.Name, err)
+	}
+	// Egress, pacing, size limits and block signatures do not change what a
+	// stored credential means or where it may be sent; changing them does
+	// not invalidate sessions. Every other field does.
+	hashable := p
+	hashable.Proxy, hashable.ProxyEnv, hashable.KeepAlive, hashable.MinIntervalMS = "", "", false, 0
+	hashable.MaxRequestBodyBytes, hashable.MaxResponseBodyBytes, hashable.BlockSignatures = 0, 0, nil
+	raw, _ := json.Marshal(hashable)
+	sum := sha256.Sum256(raw)
+	p.hash = hex.EncodeToString(sum[:])
+	return &p, nil
+}
+
+// compileRenewal validates how a provider renews credentials. A static provider
+// does not: it only stores them, for sites without a renewal to configure.
+func compileRenewal(p *Provider) error {
+	if p.Kind == "static" {
+		if p.RefreshURL != "" || p.RefreshIntervalSeconds != 0 || p.RefreshBeforeSeconds != 0 || p.RefreshMethod != "" || len(p.RefreshHeaders) > 0 || p.BodyFormat != "" || len(p.Body) > 0 || p.Response != (ResponseMapping{}) || p.ClientID != "" || p.ClientSecretEnv != "" || p.ClientAuth != "" || p.RetrySafe {
+			return errors.New("static providers cannot configure renewal")
+		}
+		return nil
+	}
+	if _, err := p.allowed(p.RefreshURL); err != nil {
+		return fmt.Errorf("provider %s refresh URL: %w", p.Name, err)
+	}
+	if p.RefreshIntervalSeconds < 1 || p.RefreshIntervalSeconds > 86400*30 {
+		return errors.New("refresh_interval_seconds must be 1–2592000")
+	}
+	if p.RefreshBeforeSeconds == 0 {
+		p.RefreshBeforeSeconds = 60
+	}
+	if p.RefreshBeforeSeconds < 0 || p.RefreshBeforeSeconds > 86400 {
+		return errors.New("invalid refresh_before_seconds")
+	}
+	if p.Kind == "oauth2" {
+		if p.RefreshMethod != "" || len(p.RefreshHeaders) > 0 || p.BodyFormat != "" || len(p.Body) > 0 || p.Response != (ResponseMapping{}) {
+			return errors.New("oauth2 uses its standard request and response; use kind http for custom flows")
+		}
+		if p.ClientAuth == "" {
+			p.ClientAuth = "none"
+		}
+		if p.ClientAuth != "none" && p.ClientAuth != "basic" && p.ClientAuth != "body" {
+			return errors.New("invalid client_auth")
+		}
+		if p.ClientAuth != "none" && (p.ClientID == "" || p.ClientSecretEnv == "") {
+			return errors.New("confidential OAuth clients need client_id and client_secret_env")
+		}
+		if p.ClientSecretEnv != "" {
+			p.secret = os.Getenv(p.ClientSecretEnv)
+			if p.secret == "" {
+				return fmt.Errorf("provider %s: client secret environment variable is missing", p.Name)
+			}
+		}
+	} else {
+		if p.RefreshMethod == "" {
+			p.RefreshMethod = "POST"
+		}
+		if p.RefreshMethod != "POST" && p.RefreshMethod != "GET" {
+			return errors.New("refresh_method must be GET or POST")
+		}
+		if p.BodyFormat == "" {
+			p.BodyFormat = "none"
+		}
+		if p.BodyFormat != "none" && p.BodyFormat != "form" && p.BodyFormat != "json" {
+			return errors.New("body_format must be none, form or json")
+		}
+		if p.BodyFormat == "none" && len(p.Body) > 0 || p.RefreshMethod == "GET" && p.BodyFormat != "none" {
+			return errors.New("request body configuration conflicts with refresh method")
+		}
+		for _, pointer := range []string{p.Response.AccessToken, p.Response.RefreshToken, p.Response.ExpiresIn, p.Response.ExpiresAt, p.Response.Success} {
+			if pointer != "" && !strings.HasPrefix(pointer, "/") {
+				return errors.New("response selectors must be RFC 6901 JSON pointers starting with /")
+			}
+		}
+		for k, v := range p.RefreshHeaders {
+			if forbiddenHeader(k) || strings.EqualFold(k, "Cookie") || !validHeader(k, v) {
+				return errors.New("invalid refresh header")
+			}
+		}
+	}
+	return nil
 }
 
 func validCookieName(name string) bool {
@@ -237,14 +262,14 @@ func compileScope(p *Provider) error {
 
 // compileEgress builds the provider's upstream clients. A configured proxy
 // that cannot be read stops startup: there is no direct-connection fallback.
-func compileEgress(p *Provider) error {
+func compileEgress(p *Provider, registered bool) error {
 	var proxy *url.URL
 	var err error
 	switch {
 	case p.Proxy != "" && p.ProxyEnv != "":
 		return errors.New("use proxy or proxy_env, not both")
 	case p.Proxy != "":
-		proxy, err = parseProxy(p.Proxy, false)
+		proxy, err = parseProxy(p.Proxy, registered)
 	case p.ProxyEnv != "":
 		value := os.Getenv(p.ProxyEnv)
 		if value == "" {
@@ -254,6 +279,9 @@ func compileEgress(p *Provider) error {
 	}
 	if err != nil {
 		return err
+	}
+	if proxy != nil {
+		p.proxyURL = proxy.String()
 	}
 	if p.MinIntervalMS < 0 || p.MinIntervalMS > 3600000 {
 		return errors.New("min_interval_ms must be 0–3600000")

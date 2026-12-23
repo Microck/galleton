@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -36,6 +38,11 @@ type Manager struct {
 	vault     *Vault
 	stopping  atomic.Bool
 	pauseMu   sync.Mutex // serializes pause changes and their persistence
+
+	providersMu sync.RWMutex // guards the providers map; a *Provider never changes
+	registerMu  sync.Mutex   // serializes registrations and their persistence
+	configured  map[string]bool
+	registered  map[string]json.RawMessage
 }
 
 func NewManager(v *Vault, c Config) (*Manager, error) {
@@ -43,11 +50,17 @@ func NewManager(v *Vault, c Config) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	m := &Manager{entries: map[string]*entry{}, providers: providers, vault: v, configured: map[string]bool{}, registered: map[string]json.RawMessage{}}
+	for name := range providers {
+		m.configured[name] = true
+	}
+	if err := m.loadRegistrations(); err != nil {
+		return nil, err
+	}
 	states, err := v.LoadAll()
 	if err != nil {
 		return nil, err
 	}
-	m := &Manager{entries: map[string]*entry{}, providers: providers, vault: v}
 	pauses, err := v.LoadPauses()
 	if err != nil {
 		return nil, err
@@ -76,21 +89,15 @@ func NewManager(v *Vault, c Config) (*Manager, error) {
 		}
 	}
 	for _, s := range states {
-		changed := false
-		if s.PendingRefresh || s.PendingRequest {
-			s.PendingRefresh = false
-			s.PendingRequest = false
-			s.Status = "uncertain"
-			s.LastError = problem(409, "renewal_uncertain", "The process stopped during a credential-bearing operation; automatic replay is paused.")
-			changed = true
-		}
-		if p, ok := providers[s.Provider]; !ok || s.ConfigHash != p.hash {
-			s.Status = "configuration_error"
-			s.LastError = problem(409, "configuration_error", "Provider configuration changed; reconnect explicitly before using it.")
+		changed := interrupted(s)
+		// Without its provider a session is only unusable for now, and ensure
+		// refuses it: a program may still register the provider, or the daemon
+		// may have been started without its usual configuration file.
+		if p := providers[s.Provider]; p != nil && s.ConfigHash != p.hash {
+			stopForConfiguration(s)
 			changed = true
 		}
 		if changed {
-			boundTerminalState(s)
 			if err = v.Save(s); err != nil {
 				return nil, err
 			}
@@ -100,6 +107,25 @@ func NewManager(v *Vault, c Config) (*Manager, error) {
 		m.entries[s.ID] = e
 	}
 	return m, nil
+}
+
+// interrupted stops a session whose last credential-bearing call has no known
+// outcome, because the process ended before recording one.
+func interrupted(s *State) bool {
+	if !s.PendingRefresh && !s.PendingRequest {
+		return false
+	}
+	s.PendingRefresh = false
+	s.PendingRequest = false
+	s.Status = "uncertain"
+	s.LastError = problem(409, "renewal_uncertain", "The process stopped during a credential-bearing operation; automatic replay is paused.")
+	boundTerminalState(s)
+	return true
+}
+func stopForConfiguration(s *State) {
+	s.Status = "configuration_error"
+	s.LastError = problem(409, "configuration_error", "Provider configuration changed; reconnect explicitly before using it.")
+	boundTerminalState(s)
 }
 func cloneState(s *State) *State {
 	n := *s
@@ -146,6 +172,11 @@ func (m *Manager) get(id string) (*entry, error) {
 		return nil, problem(404, "not_found", "Session not found.")
 	}
 	return e, nil
+}
+func (m *Manager) allEntries() []*entry {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return slices.Collect(maps.Values(m.entries))
 }
 func (m *Manager) commit(e *entry, next *State) error {
 	next.UpdatedAt = time.Now().UTC()
@@ -197,8 +228,8 @@ func (m *Manager) Import(id string, in Import) (Metadata, error) {
 	if err := checkID(id); err != nil {
 		return Metadata{}, err
 	}
-	p, ok := m.providers[in.Provider]
-	if !ok {
+	p := m.provider(in.Provider)
+	if p == nil {
 		return Metadata{}, invalid("Unknown provider.")
 	}
 	if len(in.AccessToken) > 64<<10 || len(in.RefreshToken) > 64<<10 || len(in.CookieHeader) > 128<<10 || len(in.Secrets) > 32 || len(in.Cookies) > cookiefile.MaxCookies {
@@ -212,6 +243,9 @@ func (m *Manager) Import(id string, in Import) (Metadata, error) {
 	}
 	now := time.Now().UTC()
 	s := &State{ID: id, Provider: p.Name, ConfigHash: p.hash, Status: "ready", CreatedAt: now, UpdatedAt: now, NextRefresh: now, AccessToken: in.AccessToken, RefreshToken: in.RefreshToken, AccessExpiresAt: in.AccessExpiresAt, Secrets: map[string]string{}}
+	if p.Kind == "static" {
+		s.NextRefresh = time.Time{}
+	}
 	for k, v := range in.Secrets {
 		if checkID(k) != nil || len(v) > 64<<10 {
 			return Metadata{}, invalid("Invalid secret name or size.")
@@ -349,12 +383,7 @@ func (m *Manager) Status(id string) (Metadata, error) {
 	return metadataOf(e), nil
 }
 func (m *Manager) List() []Metadata {
-	m.mu.RLock()
-	entries := make([]*entry, 0, len(m.entries))
-	for _, e := range m.entries {
-		entries = append(entries, e)
-	}
-	m.mu.RUnlock()
+	entries := m.allEntries()
 	out := []Metadata{}
 	for _, e := range entries {
 		if snapshot := e.snapshot.Load(); snapshot != nil {
@@ -393,6 +422,9 @@ func nextRefresh(s *State, p *Provider, now time.Time) time.Time {
 }
 
 func nextRefreshAfterRenewal(s, before *State, p *Provider, now time.Time) time.Time {
+	if p.Kind == "static" {
+		return time.Time{}
+	}
 	next := now.Add(time.Duration(p.RefreshIntervalSeconds) * time.Second)
 	consider := func(exp time.Time, unchanged bool) {
 		if unchanged || exp.IsZero() || !exp.After(now) {
@@ -467,6 +499,18 @@ func (m *Manager) ensure(e *entry, force bool, started time.Time) error {
 	}
 	now := time.Now().UTC()
 	s := e.state
+	// Checked before any stored credential is served: a provider can change
+	// while the daemon runs.
+	p := m.provider(s.Provider)
+	if p == nil || s.ConfigHash != p.hash {
+		return problem(409, "configuration_error", "Provider configuration does not match the imported session.")
+	}
+	if p.Kind == "static" {
+		if force {
+			return problem(409, "reauth_required", "This provider only stores credentials; they cannot be renewed. Reconnect the session.")
+		}
+		return nil
+	}
 	stillValid := s.AccessExpiresAt.IsZero() || now.Before(s.AccessExpiresAt)
 	if s.Status == "retry_wait" && now.Before(s.NextRefresh) {
 		if !force && credentialsUsable(s, now) {
@@ -478,10 +522,6 @@ func (m *Manager) ensure(e *entry, force bool, started time.Time) error {
 	}
 	if !force && s.Status == "ready" && now.Before(s.NextRefresh) && stillValid {
 		return nil
-	}
-	p := m.providers[s.Provider]
-	if p == nil || s.ConfigHash != p.hash {
-		return problem(409, "configuration_error", "Provider configuration does not match the imported session.")
 	}
 	if started.IsZero() {
 		started = time.Now()
@@ -636,7 +676,7 @@ func (m *Manager) Headers(id, rawURL string) (HeadersResult, error) {
 	started := time.Now() // the call's budget includes waiting for the session
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	p := m.providers[e.state.Provider]
+	p := m.provider(e.state.Provider)
 	if p == nil {
 		return HeadersResult{}, problem(409, "configuration_error", "Provider is unavailable.")
 	}
@@ -665,7 +705,10 @@ func (m *Manager) Capture(id, rawURL string, lines []string) (Metadata, error) {
 	if err := terminal(e.state); err != nil {
 		return Metadata{}, err
 	}
-	p := m.providers[e.state.Provider]
+	p := m.provider(e.state.Provider)
+	if p == nil || e.state.ConfigHash != p.hash {
+		return Metadata{}, problem(409, "configuration_error", "Provider configuration does not match the imported session.")
+	}
 	u, err := p.allowed(rawURL)
 	if err != nil {
 		return Metadata{}, err
@@ -718,7 +761,7 @@ func (m *Manager) Request(id string, in RequestInput) (RequestResult, error) {
 	started := time.Now()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	p := m.providers[e.state.Provider]
+	p := m.provider(e.state.Provider)
 	if p == nil {
 		return RequestResult{}, problem(409, "configuration_error", "Provider is unavailable.")
 	}
@@ -878,17 +921,12 @@ func (m *Manager) RunScheduler(ctx context.Context) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	scan := func() {
-		m.mu.RLock()
-		entries := make([]*entry, 0, len(m.entries))
-		for _, e := range m.entries {
-			entries = append(entries, e)
-		}
-		m.mu.RUnlock()
+		entries := m.allEntries()
 		for _, e := range entries {
 			if !e.mu.TryLock() {
 				continue
 			}
-			due := !e.deleted && (e.dirty || ((e.state.Status == "ready" || e.state.Status == "retry_wait") && !time.Now().Before(e.state.NextRefresh) && !m.paused(e.state.Provider)))
+			due := !e.deleted && (e.dirty || ((e.state.Status == "ready" || e.state.Status == "retry_wait") && !e.state.NextRefresh.IsZero() && !time.Now().Before(e.state.NextRefresh) && !m.paused(e.state.Provider)))
 			if !due {
 				e.mu.Unlock()
 				continue
@@ -918,7 +956,7 @@ func (m *Manager) RunScheduler(ctx context.Context) {
 }
 
 func (m *Manager) paused(provider string) bool {
-	p := m.providers[provider]
+	p := m.provider(provider)
 	if p == nil {
 		return false
 	}
@@ -942,15 +980,18 @@ type ProviderPause struct {
 	PausedUntil time.Time `json:"paused_until,omitempty"`
 }
 
+func (p *Provider) info() ProviderInfo {
+	info := ProviderInfo{Name: p.Name, Kind: p.Kind, Origins: p.Origins, Proxied: p.proxyURL != ""}
+	if until, paused := p.gate.paused(time.Now().UTC()); paused {
+		info.PausedUntil = until
+	}
+	return info
+}
+
 func (m *Manager) Providers() []ProviderInfo {
-	now := time.Now().UTC()
-	out := make([]ProviderInfo, 0, len(m.providers))
-	for _, p := range m.providers {
-		info := ProviderInfo{Name: p.Name, Kind: p.Kind, Origins: p.Origins, Proxied: p.Proxy != "" || p.ProxyEnv != ""}
-		if until, paused := p.gate.paused(now); paused {
-			info.PausedUntil = until
-		}
-		out = append(out, info)
+	out := []ProviderInfo{}
+	for _, p := range m.providerList() {
+		out = append(out, p.info())
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -963,7 +1004,7 @@ func (m *Manager) Pause(provider string, seconds int) (ProviderPause, error) {
 	if err := checkID(provider); err != nil {
 		return ProviderPause{}, err
 	}
-	p := m.providers[provider]
+	p := m.provider(provider)
 	if p == nil {
 		return ProviderPause{}, problem(404, "not_found", "Provider not found.")
 	}
@@ -988,7 +1029,7 @@ func (m *Manager) Resume(provider string) (ProviderPause, error) {
 	if err := checkID(provider); err != nil {
 		return ProviderPause{}, err
 	}
-	p := m.providers[provider]
+	p := m.provider(provider)
 	if p == nil {
 		return ProviderPause{}, problem(404, "not_found", "Provider not found.")
 	}
@@ -1013,9 +1054,9 @@ func (m *Manager) Resume(provider string) (ProviderPause, error) {
 func (m *Manager) savePauses() error {
 	now := time.Now().UTC()
 	pauses := map[string]time.Time{}
-	for name, p := range m.providers {
+	for _, p := range m.providerList() {
 		if until, paused := p.gate.paused(now); paused {
-			pauses[name] = until
+			pauses[p.Name] = until
 		}
 	}
 	return m.vault.SavePauses(pauses)
@@ -1025,7 +1066,7 @@ func (m *Manager) savePauses() error {
 // the largest adapter body limit in base64, plus room for URL and headers.
 func (m *Manager) requestEnvelopeLimit() int64 {
 	limit := int64(2 << 20)
-	for _, p := range m.providers {
+	for _, p := range m.providerList() {
 		if n := int64(base64.StdEncoding.EncodedLen(int(p.maxRequest))) + 1<<20; n > limit {
 			limit = n
 		}
@@ -1050,12 +1091,7 @@ func (m *Manager) BeginShutdown() { m.stopping.Store(true) }
 // FlushAll saves in-memory rotations after requests and scheduler work drain.
 // It never starts a new network operation, including during shutdown.
 func (m *Manager) FlushAll() error {
-	m.mu.RLock()
-	entries := make([]*entry, 0, len(m.entries))
-	for _, e := range m.entries {
-		entries = append(entries, e)
-	}
-	m.mu.RUnlock()
+	entries := m.allEntries()
 	var result error
 	for _, e := range entries {
 		e.mu.Lock()

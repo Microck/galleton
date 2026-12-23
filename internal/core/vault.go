@@ -45,6 +45,41 @@ func DefaultDir() string {
 	}
 	return filepath.Join(d, "galleton")
 }
+
+var errLocked = errors.New("state directory is already locked by another daemon")
+
+const daemonLock = "daemon.lock"
+
+func lockDirectory(dir string) (*os.File, error) {
+	return lockFile(filepath.Join(dir, daemonLock), false)
+}
+
+// Running reports whether a daemon owns the state directory. The operating
+// system drops the lock with the process, so this also holds after a crash.
+func Running(dir string) (bool, error) {
+	// Shared, so that two callers do not mistake each other for the daemon.
+	lock, err := lockFile(filepath.Join(dir, daemonLock), true)
+	if errors.Is(err, errLocked) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, unlockFile(lock)
+}
+
+// TryLock takes a lock file in the state directory; ok is false while another
+// process holds it.
+func TryLock(path string) (unlock func(), ok bool, err error) {
+	lock, err := lockFile(path, false)
+	if errors.Is(err, errLocked) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return func() { _ = unlockFile(lock) }, true, nil
+}
 func randomBytes(n int) ([]byte, error) { b := make([]byte, n); _, err := rand.Read(b); return b, err }
 
 func safeRead(path string, limit int64) ([]byte, error) {
@@ -96,7 +131,7 @@ func createSecret(path string, size int, text bool) error {
 	ok = true
 	return nil
 }
-func ensureDir(dir string) error {
+func EnsureDir(dir string) error {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return err
@@ -117,14 +152,14 @@ func ensureDir(dir string) error {
 	return os.Chmod(dir, 0700)
 }
 func Init(dir string) error {
-	if err := ensureDir(dir); err != nil {
+	if err := EnsureDir(dir); err != nil {
 		return err
 	}
 	lock, err := lockDirectory(dir)
 	if err != nil {
 		return err
 	}
-	defer unlockDirectory(lock)
+	defer unlockFile(lock)
 	if os.Getenv("GALLETON_MASTER_KEY") == "" {
 		if err = createSecret(filepath.Join(dir, "master.key"), 32, false); err != nil {
 			return err
@@ -139,7 +174,7 @@ func Init(dir string) error {
 	}
 	configPath := filepath.Join(dir, "adapters.json")
 	if _, err = os.Stat(configPath); os.IsNotExist(err) {
-		return atomicWrite(configPath, []byte("{\"providers\": []}\n"))
+		return AtomicWrite(configPath, []byte("{\"providers\": []}\n"))
 	}
 	return err
 }
@@ -172,15 +207,30 @@ func ReadAPIToken(dir string) (string, error) {
 	}
 	return token, nil
 }
-func OpenVault(dir string) (*Vault, error) {
-	if err := ensureDir(dir); err != nil {
+
+// sourceKey reads the key of a vault that sessions are adopted from. Its own key
+// file wins, because GALLETON_MASTER_KEY belongs to the adopting daemon.
+func sourceKey(dir string) ([]byte, error) {
+	if b, err := safeRead(filepath.Join(dir, "master.key"), 32); err == nil && len(b) == 32 {
+		return b, nil
+	}
+	return masterKey(dir)
+}
+func OpenVault(dir string) (*Vault, error) { return openVault(dir, masterKey) }
+func openVault(dir string, masterKey func(string) ([]byte, error)) (*Vault, error) {
+	if err := EnsureDir(dir); err != nil {
 		return nil, err
 	}
 	lock, err := lockDirectory(dir)
+	// Running holds the lock for an instant to see whether a daemon does.
+	for deadline := time.Now().Add(time.Second); errors.Is(err, errLocked) && time.Now().Before(deadline); {
+		time.Sleep(50 * time.Millisecond)
+		lock, err = lockDirectory(dir)
+	}
 	if err != nil {
 		return nil, err
 	}
-	fail := func(err error) (*Vault, error) { unlockDirectory(lock); return nil, err }
+	fail := func(err error) (*Vault, error) { unlockFile(lock); return nil, err }
 	key, err := masterKey(dir)
 	if err != nil {
 		return fail(err)
@@ -203,7 +253,7 @@ func (v *Vault) Close() error {
 	if v.lock == nil {
 		return nil
 	}
-	err := unlockDirectory(v.lock)
+	err := unlockFile(v.lock)
 	v.lock = nil
 	return err
 }
@@ -232,7 +282,7 @@ func (v *Vault) Save(s *State) error {
 	if err != nil {
 		return err
 	}
-	return atomicWrite(filepath.Join(v.dir, sessionFilename(s.ID)), blob)
+	return AtomicWrite(filepath.Join(v.dir, sessionFilename(s.ID)), blob)
 }
 
 // providerPausesFile holds client-set provider pauses, so a restart does not
@@ -283,7 +333,7 @@ func (v *Vault) SavePauses(pauses map[string]time.Time) error {
 	if err != nil {
 		return err
 	}
-	if err := atomicWrite(path, blob); err != nil {
+	if err := AtomicWrite(path, blob); err != nil {
 		return err
 	}
 	if v.pauseSyncHook != nil {
@@ -312,6 +362,41 @@ func (v *Vault) LoadPauses() (map[string]time.Time, error) {
 	return pauses, nil
 }
 
+// providersFile holds the providers that programs registered through the API,
+// encrypted because a proxy URL may carry credentials.
+const providersFile = "registered-providers.v1"
+
+func (v *Vault) SaveProviders(providers map[string]json.RawMessage) error {
+	raw, err := json.Marshal(providers)
+	if err != nil {
+		return err
+	}
+	blob, err := v.seal(raw, "galleton:registered-providers:v1")
+	if err != nil {
+		return err
+	}
+	return AtomicWrite(filepath.Join(v.dir, providersFile), blob)
+}
+
+func (v *Vault) LoadProviders() (map[string]json.RawMessage, error) {
+	b, err := safeRead(filepath.Join(v.dir, providersFile), 64<<20)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	plain, err := v.open(b, "galleton:registered-providers:v1")
+	if err != nil {
+		return nil, err
+	}
+	var providers map[string]json.RawMessage
+	if json.Unmarshal(plain, &providers) != nil {
+		return nil, errors.New("invalid registered providers")
+	}
+	return providers, nil
+}
+
 func loadRevisionWatermark(dir string) (uint64, error) {
 	b, err := safeRead(filepath.Join(dir, revisionWatermarkFile), 64)
 	if os.IsNotExist(err) {
@@ -331,7 +416,7 @@ func (v *Vault) writeRevisionLocked(revision uint64) error {
 	if revision > maxRevision {
 		return errors.New("revision limit reached")
 	}
-	if err := atomicWrite(filepath.Join(v.dir, revisionWatermarkFile), []byte(strconv.FormatUint(revision, 10)+"\n")); err != nil {
+	if err := AtomicWrite(filepath.Join(v.dir, revisionWatermarkFile), []byte(strconv.FormatUint(revision, 10)+"\n")); err != nil {
 		return err
 	}
 	v.revision = revision
@@ -472,7 +557,7 @@ func (v *Vault) Delete(id string) error {
 	}
 	return syncDir(v.dir)
 }
-func atomicWrite(path string, b []byte) error {
+func AtomicWrite(path string, b []byte) error {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, ".pending-*")
 	if err != nil {

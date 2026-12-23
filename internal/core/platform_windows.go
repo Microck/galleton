@@ -5,7 +5,6 @@ package core
 import (
 	"errors"
 	"os"
-	"path/filepath"
 	"syscall"
 	"unsafe"
 )
@@ -15,8 +14,7 @@ var lockFileEx = kernel32.NewProc("LockFileEx")
 var unlockFileEx = kernel32.NewProc("UnlockFileEx")
 var moveFileEx = kernel32.NewProc("MoveFileExW")
 
-func lockDirectory(dir string) (*os.File, error) {
-	path := filepath.Join(dir, "daemon.lock")
+func lockFile(path string, shared bool) (*os.File, error) {
 	if fi, err := os.Lstat(path); err == nil && !fi.Mode().IsRegular() {
 		return nil, errors.New("invalid lock file")
 	}
@@ -24,15 +22,19 @@ func lockDirectory(dir string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	flags := uintptr(3) // LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY
+	if shared {
+		flags = 1
+	}
 	ov := syscall.Overlapped{}
-	ok, _, _ := lockFileEx.Call(f.Fd(), 3, 0, 1, 0, uintptr(unsafe.Pointer(&ov)))
+	ok, _, _ := lockFileEx.Call(f.Fd(), flags, 0, 1, 0, uintptr(unsafe.Pointer(&ov)))
 	if ok == 0 {
 		f.Close()
-		return nil, errors.New("state directory is already locked by another daemon")
+		return nil, errLocked
 	}
 	return f, nil
 }
-func unlockDirectory(f *os.File) error {
+func unlockFile(f *os.File) error {
 	ov := syscall.Overlapped{}
 	unlockFileEx.Call(f.Fd(), 0, 1, 0, uintptr(unsafe.Pointer(&ov)))
 	return f.Close()

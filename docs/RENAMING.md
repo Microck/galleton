@@ -8,7 +8,7 @@ Executable source is in `cmd/galleton`. Environment variables use `GALLETON_`, i
 
 The encrypted format is deliberately unchanged: `SK01` and its internal `sessionkit:v1:` authenticated-data namespace remain compatible. Continue using the existing state directory with `--dir /existing/state`; supply the same externally managed key bytes under `GALLETON_MASTER_KEY`. The rename does not move, overwrite, or reimport credentials.
 
-Stop an earlier manually installed startup job before installing the newly named job against the same state directory. Do not run both concurrently. Installed-service migration was not tested; the encrypted-state format has a synthetic compatibility regression test.
+Remove an earlier startup job before running `galleton service install`. The encrypted-state format has a synthetic compatibility regression test.
 
 ## Distribution
 
