@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -170,5 +171,9 @@ func download(ctx context.Context, release Release, target string) error {
 	if sum := sha256.Sum256(raw); !strings.EqualFold(hex.EncodeToString(sum[:]), file.SHA256) {
 		return errors.New("the Galleton download does not match its checksum; nothing was installed")
 	}
+	// A process that starts meanwhile would inherit the open file, and Linux does
+	// not run a file that is open for writing.
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
 	return os.WriteFile(target, raw, 0700)
 }
