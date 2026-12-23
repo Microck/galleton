@@ -27,6 +27,7 @@ Optional per-provider fields, described in [Provider options](#provider-options)
 | `protected_cookies` | Cookie names that only a successful renewal may set. Managed responses and `/cookies` captures cannot replace them. |
 | `proxy` / `proxy_env` | Egress proxy: `http`, `https`, `socks5` or `socks5h`. Fails closed; never falls back to a direct connection. |
 | `block_signatures` | Bot-protection responses that mean "try later", not "log in again". |
+| `block_pause_seconds` | Pause the whole provider for this long when a renewal is blocked. |
 | `min_interval_ms` | Minimum gap between upstream calls of this provider, renewals and managed requests together. |
 | `keep_alive` | Reuse connections for managed requests. Renewals always use a fresh connection. |
 | `max_request_body_bytes` / `max_response_body_bytes` | Managed request limits. Defaults 1 MiB and 4 MiB, at most 64 MiB each. |
@@ -35,7 +36,7 @@ The next refresh is the earliest of the configured interval, an access-token exp
 
 The refresh endpoint and all resource destinations must be allowlisted. Redirects are not followed. Cookies are scoped more narrowly than browser Domain semantics: they remain on the exact issuing origin, even when the server sets a parent `Domain`, unless that `Domain` equals the adapter's declared `cookie_domain`. Bearer access tokens may be sent to any explicitly listed origin; never mix unrelated providers or untrusted destinations in one adapter.
 
-A change to any field invalidates sessions imported under the old configuration (`configuration_error`), with one exception: `proxy`, `proxy_env`, `keep_alive`, `min_interval_ms`, `max_request_body_bytes`, `max_response_body_bytes` and `block_signatures` describe egress and pacing, not what a credential means or where it may go, so changing them keeps existing sessions.
+A change to any field invalidates sessions imported under the old configuration (`configuration_error`), with one exception: `proxy`, `proxy_env`, `keep_alive`, `min_interval_ms`, `max_request_body_bytes`, `max_response_body_bytes`, `block_signatures` and `block_pause_seconds` describe egress and pacing, not what a credential means or where it may go, so changing them keeps existing sessions.
 
 ## Registered providers
 
@@ -173,6 +174,8 @@ Bot-protection layers answer with a challenge page while the credential is still
 A signature matches when the status is listed and every configured matcher holds: `body_contains` (a substring of the response body), `header` (present) with optional `header_contains`, and `not_json` (the body is not a JSON document, so it is not the provider's own error). Status codes must be 2xx or 400–599, never 401 or 3xx, and each signature needs at least one matcher besides the status, so a real revocation is not hidden. Some bot walls serve their challenge page with HTTP 200; a signature that lists a 2xx status must set `body_contains`, so only a body carrying the challenge marker counts and an ordinary successful renewal is never read as a block. Pick a marker the provider's real renewal response cannot contain.
 
 A matching renewal response becomes `upstream_blocked`: the session moves to `retry_wait` with exponential backoff, `Retry-After` is honored (bounded to 24 hours), credentials are kept, and protected cookies in the response are ignored. Clients keep receiving still-valid credentials meanwhile. HTTP 401 and OAuth `invalid_grant` remain `reauth_required` even when a signature would match. A 403 that matches no signature also remains `reauth_required`.
+
+The backoff starts at seconds and concerns only that session. For a site that punishes repeated attempts, `block_pause_seconds` (1–86400) also [pauses](#pacing-and-pause) the whole provider after a blocked renewal, so none of its sessions contacts the site until then. `retry_at` is the end of the pause, and any client can lift it early.
 
 ### Pacing and pause
 

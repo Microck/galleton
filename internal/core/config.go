@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 )
 
 func LoadConfig(path string) (Config, error) {
@@ -151,6 +152,7 @@ func compileProvider(p Provider, registered bool) (*Provider, error) {
 	hashable := p
 	hashable.Proxy, hashable.ProxyEnv, hashable.KeepAlive, hashable.MinIntervalMS = "", "", false, 0
 	hashable.MaxRequestBodyBytes, hashable.MaxResponseBodyBytes, hashable.BlockSignatures = 0, 0, nil
+	hashable.BlockPauseSeconds = 0
 	raw, _ := json.Marshal(hashable)
 	sum := sha256.Sum256(raw)
 	p.hash = hex.EncodeToString(sum[:])
@@ -301,6 +303,12 @@ func compileEgress(p *Provider, registered bool) error {
 	}
 	if err := validateBlockSignatures(p.BlockSignatures); err != nil {
 		return err
+	}
+	if p.BlockPauseSeconds < 0 || p.BlockPauseSeconds > int(maxPause/time.Second) {
+		return errors.New("block_pause_seconds must be 0–86400")
+	}
+	if p.BlockPauseSeconds > 0 && len(p.BlockSignatures) == 0 {
+		return errors.New("block_pause_seconds needs block_signatures")
 	}
 	p.renewal = newUpstreamClient(proxy, false)
 	p.resource = p.renewal

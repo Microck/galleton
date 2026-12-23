@@ -197,6 +197,45 @@ func TestBlockSignatureIsTemporaryRefusalNotReauth(t *testing.T) {
 	wantCode(t, err, "reauth_required")
 }
 
+func TestBlockedRenewalPausesTheProvider(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(403)
+		fmt.Fprint(w, "<html>captcha-delivery.com</html>")
+	}))
+	defer server.Close()
+	p := cookieProvider(server.URL)
+	p.BlockPauseSeconds = 3600
+	if _, err := compileProvider(p, false); err == nil {
+		t.Fatal("block_pause_seconds was accepted without block_signatures")
+	}
+	p.BlockSignatures = []BlockSignature{{Status: []int{403}, NotJSON: true}}
+	m, _, _ := managerFor(t, p)
+	for _, id := range []string{"alice", "bob"} {
+		if _, err := m.Import(id, Import{Provider: "test", CookieOrigin: server.URL, CookieHeader: "sid=" + id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	started := time.Now()
+	_, err := m.Refresh("alice")
+	wantCode(t, err, "upstream_blocked")
+	if at := AsProblem(err).RetryAt; at.Before(started.Add(3599 * time.Second)) {
+		t.Fatalf("retry_at %v is before the end of the pause", at)
+	}
+	_, err = m.Refresh("bob")
+	wantCode(t, err, "provider_paused")
+	if calls.Load() != 1 {
+		t.Fatalf("%d calls reached a site that had blocked the first", calls.Load())
+	}
+	// Whoever solves the challenge can lift the pause for all sessions.
+	if _, err := m.Resume("test"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.Refresh("bob")
+	wantCode(t, err, "upstream_blocked")
+}
+
 func TestBlockSignatureDoesNotHideInvalidGrant(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(400)
