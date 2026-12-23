@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -142,22 +140,6 @@ func TestOversizedRenewalPersistsBoundedUncertainty(t *testing.T) {
 	}
 	if states[0].Status != "uncertain" || states[0].PendingRefresh || !stateFitsVault(states[0]) {
 		t.Fatalf("oversized renewal was not durably bounded: %#v", states[0])
-	}
-}
-
-func TestWindowsTaskHasRecurringRecoveryTrigger(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "deploy", "install-windows.ps1"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	script := string(raw)
-	for _, required := range []string{
-		"$RecoveryTrigger", "-RepetitionInterval", "@($LogonTrigger, $RecoveryTrigger)",
-		"-MultipleInstances IgnoreNew",
-	} {
-		if !strings.Contains(script, required) {
-			t.Fatalf("Windows recovery configuration missing %q", required)
-		}
 	}
 }
 

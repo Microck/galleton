@@ -28,6 +28,31 @@ jobs:
           cache: false
       - run: go test -race -count=1 -cover ./...
       - run: go vet ./...
+  # Installs the login service for real, on throwaway machines.
+  service:
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: '3.13'
+      - name: Start a systemd user manager
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+      - run: python tests/service.py
   clients-and-integration:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -51,6 +76,7 @@ jobs:
       - run: git diff --exit-code -- sdk/typescript/dist
       - run: PYTHONPATH=sdk/python python -m unittest discover -s sdk/python -v
       - run: python tests/integration.py
+      - run: scripts/build-release.sh
   rust:
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -5,12 +5,10 @@ package core
 import (
 	"errors"
 	"os"
-	"path/filepath"
 	"syscall"
 )
 
-func lockDirectory(dir string) (*os.File, error) {
-	path := filepath.Join(dir, "daemon.lock")
+func lockFile(path string, shared bool) (*os.File, error) {
 	if fi, err := os.Lstat(path); err == nil && !fi.Mode().IsRegular() {
 		return nil, errors.New("invalid lock file")
 	}
@@ -18,13 +16,17 @@ func lockDirectory(dir string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	how := syscall.LOCK_EX
+	if shared {
+		how = syscall.LOCK_SH
+	}
+	if err = syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB); err != nil {
 		f.Close()
-		return nil, errors.New("state directory is already locked by another daemon")
+		return nil, errLocked
 	}
 	return f, nil
 }
-func unlockDirectory(f *os.File) error {
+func unlockFile(f *os.File) error {
 	err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 	closeErr := f.Close()
 	if err != nil {

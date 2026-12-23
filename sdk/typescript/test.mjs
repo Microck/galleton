@@ -3,6 +3,12 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { json } from "node:stream/consumers";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { Galleton, GalletonError, ManagedResponse } from "./dist/index.js";
 
 test("rejects remote daemon URLs and credential-bearing URLs", () => {
@@ -128,4 +134,46 @@ test("invalid provider names and seconds throw without a network request", () =>
   assert.throws(() => c.pause("../x", 60), TypeError);
   assert.throws(() => c.resume("a/b"), TypeError);
   for (const s of [0, 86401, 1.5, NaN]) assert.throws(() => c.pause("x", s), TypeError);
+});
+
+test("open installs a checked download, shares the daemon and restarts it", {timeout: 120000}, async () => {
+  const temp = mkdtempSync(join(tmpdir(), "galleton-sdk-"));
+  const suffix = process.platform === "win32" ? ".exe" : "";
+  const built = join(temp, "built" + suffix);
+  const dir = join(temp, "state");
+  execFileSync("go", ["build", "-o", built, "./cmd/galleton"], {cwd: new URL("../../", import.meta.url)});
+  const bytes = readFileSync(built);
+  const site = createServer((request, response) => {
+    if (request.url === "/galleton") response.end(bytes);
+    else response.end(request.headers.cookie ?? "");
+  });
+  site.listen(0, "127.0.0.1");
+  await once(site, "listening");
+  const origin = `http://127.0.0.1:${site.address().port}`;
+  const os = process.platform === "win32" ? "windows" : process.platform;
+  const platform = `${os}-${process.arch === "x64" ? "amd64" : process.arch}`;
+  const release = sha256 => ({version: "0.2.0", files: {[platform]: {url: origin + "/galleton", sha256}}});
+  const provider = {name: "shop", kind: "static", origins: [origin], allow_http_loopback: true};
+  const stop = () => execFileSync(built, ["shutdown", "--dir", dir], {stdio: "ignore"});
+  try {
+    await assert.rejects(Galleton.open({dir, release: release("0".repeat(64)), providers: [provider]}), /checksum/);
+    const options = {dir, release: release(createHash("sha256").update(bytes).digest("hex")), providers: [provider]};
+    const first = await Galleton.open(options);
+    await first.connect("me", {provider: "shop", cookie_origin: origin, cookie_header: "sid=1"});
+    // The second program finds the installed copy and needs no download.
+    const second = await Galleton.open({dir, release: {version: "0.2.0", files: {}}});
+    assert.equal((await second.request("me", origin + "/")).text(), "sid=1");
+    await assert.rejects(second.unregister("shop"), error => error instanceof GalletonError && error.status === 409);
+
+    stop();
+    // While it stops, the old daemon may still answer or cut a call off.
+    await sleep(1000);
+    assert.equal((await first.status("me")).status, "ready");
+    assert.equal((await second.request("me", origin + "/")).text(), "sid=1");
+  } finally {
+    try { stop(); } catch {}
+    site.closeAllConnections(); site.close();
+    await sleep(500);
+    rmSync(temp, {recursive: true, force: true, maxRetries: 20});
+  }
 });

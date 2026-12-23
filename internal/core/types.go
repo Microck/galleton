@@ -9,13 +9,15 @@ import (
 	"github.com/Microck/galleton/cookiefile"
 )
 
-const Version = "0.1.3"
+// Version is a variable only so that tests can build an older or newer daemon.
+var Version = "0.2.0"
 
-// Provider is trusted operator configuration, never supplied by an API caller.
+// Provider is trusted: it comes from the operator's configuration file or from a
+// local program that registers it with the API token.
 // URLs are explicitly allowlisted. Templates are substitutions, not executable code.
 type Provider struct {
 	Name                   string            `json:"name"`
-	Kind                   string            `json:"kind"` // oauth2 or http
+	Kind                   string            `json:"kind"` // oauth2, http or static
 	Origins                []string          `json:"origins"`
 	RefreshURL             string            `json:"refresh_url"`
 	RefreshMethod          string            `json:"refresh_method,omitempty"`
@@ -44,6 +46,7 @@ type Provider struct {
 	BlockSignatures      []BlockSignature `json:"block_signatures,omitempty"`
 	secret               string
 	hash                 string
+	proxyURL             string // resolved egress proxy; may hold credentials
 	cookieDomain         string // normalized CookieDomain, without a leading dot
 	protected            map[string]bool
 	maxRequest           int64

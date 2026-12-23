@@ -13,7 +13,8 @@
 
 ## why
 
-- one Go daemon serves clients written in any language
+- one Go daemon serves clients written in any language, and one running copy serves every program of a user
+- it needs no setup by hand: a program installs and starts it on first use
 - OAuth refresh and configured HTTP renewal adapters share one service
 - encrypted local storage persists credentials and rotation checkpoints
 - managed requests coordinate per-session use and save response cookies
@@ -21,7 +22,49 @@
 
 the daemon cannot extend a provider's token lifetime or bypass revocation, reauthentication, or provider limits. it is a single-host, single-trust-domain service, not a multi-tenant authorization layer.
 
-## start here
+## use it from a CLI
+
+every program of a user shares one daemon. your program brings two things: its provider, in the [adapter format](docs/ADAPTERS.md), and `galleton.json` from a [release](https://github.com/Microck/galleton/releases), which names one version and its checksums. commit both and open the daemon:
+
+```go
+//go:embed galleton.json
+var pinned []byte
+
+//go:embed provider.json
+var provider []byte
+
+var release client.Release
+if err := json.Unmarshal(pinned, &release); err != nil { return err }
+sessions, err := client.Open(ctx, client.Options{
+	Release:   release,
+	Providers: []client.ProviderConfig{provider},
+})
+```
+
+```ts
+const sessions = await Galleton.open({ release, providers: [provider] });
+```
+
+`open` uses the installed Galleton, or downloads and checks the one you pinned. it starts the daemon if needed, registers the provider and returns a client. your users install and configure nothing.
+
+- the newest version that any program brings along wins, and saved sessions stay
+- the daemon picks a free port, and stops after 10 minutes without calls. the client starts it again by itself
+- `galleton service install` keeps it running from login on, so sessions are renewed while no program is in use. offer this if your provider's logins expire within days. it uses systemd on Linux, launchd on macOS and a scheduled task on Windows, without administrator rights
+- `adopt` moves the sessions of a private state directory into the shared daemon, without a new login. register the provider first, with the same definition
+- a daemon that someone runs by hand with `serve` is used too, but never replaced
+- pass `executable` if you ship Galleton with your program instead of downloading it
+
+### from any other language
+
+1. look for `bin/galleton` (`bin\galleton.exe` on Windows) in the user's state directory: `~/.config/galleton` on Linux (or under `$XDG_CONFIG_HOME`), `~/Library/Application Support/galleton` on macOS, `%AppData%\galleton` on Windows.
+2. if it is there, run `galleton up --min-version VERSION`. if it is missing, or `up` exits with status 3, download the file for the user's system from `galleton.json`, check its SHA-256 and run `up` with that file. it installs itself.
+3. `up` prints `url` and `token_file` as JSON. send the token in that file as `Authorization: Bearer`.
+4. register your provider with `PUT /v1/providers/{name}`. repeating it changes nothing, so do it on every start. then use the rest of the [API](docs/openapi.json).
+5. the daemon removes `endpoint.json` from the state directory when it stops. if you hold the address for longer than one command, check before a call that the file still has your `url`; if not, or if a connection is refused, run `up` again.
+
+the Python and Rust SDKs take the address and token from step 3.
+
+## try it
 
 build the daemon and disposable demo provider with Go:
 
@@ -36,7 +79,7 @@ run the demo provider in one terminal:
 ./bin/demo-provider --ttl 10s
 ```
 
-start the daemon in another:
+run a private daemon in another, with its own state directory and a configuration file:
 
 ```sh
 ./bin/galleton init --dir ./state
@@ -82,13 +125,17 @@ if (!response.ok) throw new Error(`Upstream HTTP ${response.status}`);
 console.log(response.json());
 ```
 
+this connects to the private daemon above, on the default port 8766. programs that share the user's daemon use `open` instead.
+
 the daemon API token grants access to every profile in its state directory. keep it server-side; do not expose it to browsers or end users.
 
 ## configure a provider
 
+a program registers its provider in the running daemon. for a daemon you run yourself, put providers in a file and pass it with `serve --config`; those win over registered ones.
+
 start with [the adapter template](examples/adapters.template.json). its endpoints are examples, not live integrations. configure only provider-approved renewal endpoints and allowlist only the exact trusted origins that need credential access.
 
-cookie adapters require an endpoint that returns replacement `Set-Cookie` values. for OAuth adapters, a refresh token issued for the registered client is required; an access token alone is not enough. see the [adapter reference](docs/ADAPTERS.md) for supported fields and templates.
+cookie adapters require an endpoint that returns replacement `Set-Cookie` values. for OAuth adapters, a refresh token issued for the registered client is required; an access token alone is not enough. a `static` provider has nothing to renew: it only keeps a login and the cookies the site replaces. see the [adapter reference](docs/ADAPTERS.md) for supported fields and templates.
 
 every provider can opt into a few extras, all off by default:
 
@@ -119,13 +166,13 @@ see [SECURITY.md](SECURITY.md) for the full security model and limitations.
 ```sh
 make test
 make integration
+python tests/service.py   # installs and removes the login service; for disposable machines
 cargo test --manifest-path sdk/rust/Cargo.toml
 ```
 
 ## documentation
 
 - [adapter reference](docs/ADAPTERS.md)
-- [deployment and startup installers](deploy/README.md)
 - [OpenAPI description](docs/openapi.json)
 - [security model](SECURITY.md)
 - [verification status](docs/VERIFICATION.md)
