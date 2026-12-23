@@ -596,6 +596,15 @@ func (m *Manager) ensure(e *entry, force bool, started time.Time) error {
 				pending.NextRefresh = result.RetryAt
 			}
 			result.RetryAt = pending.NextRefresh
+			if result.Code == "upstream_blocked" && p.BlockPauseSeconds > 0 {
+				// The other sessions share the address that was blocked. An
+				// early resume leaves this session with its normal backoff. If
+				// saving fails, the pause still holds until a restart.
+				_, _ = m.Pause(p.Name, p.BlockPauseSeconds)
+				if until, paused := p.gate.paused(e.completed); paused && until.After(result.RetryAt) {
+					result.RetryAt = until
+				}
+			}
 		case "reauth_required":
 			pending.Status = "reauth_required"
 		case "renewal_uncertain":

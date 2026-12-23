@@ -44,6 +44,7 @@ type Provider struct {
 	MaxRequestBodyBytes  int64            `json:"max_request_body_bytes,omitempty"`
 	MaxResponseBodyBytes int64            `json:"max_response_body_bytes,omitempty"`
 	BlockSignatures      []BlockSignature `json:"block_signatures,omitempty"`
+	BlockPauseSeconds    int              `json:"block_pause_seconds,omitempty"`
 	secret               string
 	hash                 string
 	proxyURL             string // resolved egress proxy; may hold credentials
